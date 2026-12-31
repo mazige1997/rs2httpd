@@ -40,11 +40,16 @@ jobs:
                    armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf; do
             if [ "$t" = "x86_64-unknown-linux-gnu" ] || [ "$t" = "x86_64-unknown-linux-musl" ]; then
               cargo build --release --target "$t"
+              mkdir -p "dist/$t"
+              cp "target/$t/release/rtp2httpd" "dist/$t/"
             else
-              cross build --release --target "$t"
+              # cross gets its own target dir: sharing target/ with the host
+              # cargo makes cross run the host-built build script, which links
+              # against a newer glibc than the cross container provides.
+              CARGO_TARGET_DIR="$PWD/target-cross" cross build --release --target "$t"
+              mkdir -p "dist/$t"
+              cp "target-cross/$t/release/rtp2httpd" "dist/$t/"
             fi
-            mkdir -p "dist/$t"
-            cp "target/$t/release/rtp2httpd" "dist/$t/"
           done
 
       - name: Upload binaries

@@ -208,6 +208,44 @@ pub fn platform_set_parent_death_signal(sig: i32) {
     }
 }
 
+/// SOL_IPV6 is not exported by the apple libc crate; IPPROTO_IPV6 is the
+/// same socket-option level (41) on every platform.
+#[cfg(target_vendor = "apple")]
+const SOL_IPV6: libc::c_int = libc::IPPROTO_IPV6;
+#[cfg(not(target_vendor = "apple"))]
+const SOL_IPV6: libc::c_int = libc::SOL_IPV6;
+
+/// Build a sockaddr_in6, filling sin6_len on BSD-family platforms where the
+/// field exists in the libc struct (Linux has no such field).
+fn make_sockaddr_in6(
+    ip: &std::net::Ipv6Addr,
+    port: u16,
+    flowinfo: u32,
+    scope: u32,
+) -> libc::sockaddr_in6 {
+    #[cfg(target_vendor = "apple")]
+    {
+        libc::sockaddr_in6 {
+            sin6_len: std::mem::size_of::<libc::sockaddr_in6>() as u8,
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: port,
+            sin6_flowinfo: flowinfo,
+            sin6_addr: to_in6_addr(ip),
+            sin6_scope_id: scope,
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: port,
+            sin6_flowinfo: flowinfo,
+            sin6_addr: to_in6_addr(ip),
+            sin6_scope_id: scope,
+        }
+    }
+}
+
 /// Join a multicast group on a raw socket fd (port of platform_mcast_join).
 /// Unix-only; other platforms report failure to the caller.
 pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option<&std::net::IpAddr>, ifindex: u32) -> i32 {
@@ -307,25 +345,13 @@ pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option
                     if let std::net::IpAddr::V6(s6) = src {
                         let mut gsr: libc::group_source_req = std::mem::zeroed();
                         gsr.gsr_interface = ifindex;
-                        let sin6 = libc::sockaddr_in6 {
-                            sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                            sin6_port: g6.port(),
-                            sin6_flowinfo: g6.flowinfo(),
-                            sin6_addr: to_in6_addr(g6.ip()),
-                            sin6_scope_id: g6.scope_id(),
-                        };
+                        let sin6 = make_sockaddr_in6(g6.ip(), g6.port(), g6.flowinfo(), g6.scope_id());
                         std::ptr::copy_nonoverlapping(
                             &sin6 as *const libc::sockaddr_in6 as *const u8,
                             &mut gsr.gsr_group as *mut libc::sockaddr_storage as *mut u8,
                             std::mem::size_of::<libc::sockaddr_in6>(),
                         );
-                        let ssin6 = libc::sockaddr_in6 {
-                            sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                            sin6_port: 0,
-                            sin6_flowinfo: 0,
-                            sin6_addr: to_in6_addr(s6),
-                            sin6_scope_id: 0,
-                        };
+                        let ssin6 = make_sockaddr_in6(s6, 0, 0, 0);
                         std::ptr::copy_nonoverlapping(
                             &ssin6 as *const libc::sockaddr_in6 as *const u8,
                             &mut gsr.gsr_source as *mut libc::sockaddr_storage as *mut u8,
