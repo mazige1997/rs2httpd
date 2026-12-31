@@ -149,7 +149,7 @@ pub async fn run_unix_accept_loop(listener: std::os::unix::net::UnixListener) {
 }
 
 #[cfg(unix)]
-fn handle_unix_client(stream: tokio::net::UnixStream) {
+fn handle_unix_client(mut stream: tokio::net::UnixStream) {
     // Minimal HTTP handling over unix sockets: parse one request and route.
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
