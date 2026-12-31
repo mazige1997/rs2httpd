@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Primary Linux build (runs the test suite)
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            test: true
+          # Static Linux binary, useful for routers / embedded devices
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            packages: musl-tools
+          # ARM64 Linux (e.g. ARM routers, Raspberry Pi 4/5, ARM NAS)
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          # Apple silicon
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # Intel macOS
+          - os: macos-13
+            target: x86_64-apple-darwin
+          # Windows
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            test: true
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        if: matrix.packages
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross (ARM64 Linux cross builds)
+        if: matrix.cross
+        run: cargo install cross --locked
+
+      - name: Build
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+        shell: bash
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --release
+        shell: bash
+
+      - name: Prepare artifact name
+        if: runner.os != 'Windows'
+        run: echo "ARTIFACT=rtp2httpd" >> $GITHUB_ENV
+        shell: bash
+      - name: Prepare artifact name (Windows)
+        if: runner.os == 'Windows'
+        run: echo "ARTIFACT=rtp2httpd.exe" >> $env:GITHUB_ENV
+        shell: pwsh
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtp2httpd-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ env.ARTIFACT }}
+          if-no-files-found: error
