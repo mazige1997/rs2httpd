@@ -351,7 +351,7 @@ pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option
                 libc::setsockopt(
                     fd,
                     libc::SOL_IPV6,
-                    libc::IPV6_JOIN_GROUP,
+                    IPV6_JOIN_GROUP,
                     &mreq as *const _ as *const libc::c_void,
                     std::mem::size_of::<libc::ipv6_mreq>() as libc::socklen_t,
                 )

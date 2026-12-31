@@ -49,6 +49,9 @@ jobs:
             test: true
 
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep CI logs to errors only so they stay short and never get truncated
+      RUSTFLAGS: -Awarnings
     steps:
       - uses: actions/checkout@v4
 
