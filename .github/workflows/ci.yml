@@ -7,93 +7,106 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Primary Linux build (runs the test suite)
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            test: true
-          # Static Linux binary, useful for routers / embedded devices
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            packages: musl-tools
-          # ARM64 Linux (e.g. ARM routers, Raspberry Pi 4/5, ARM NAS)
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            cross: true
-          # ARM64 Linux static binary
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            cross: true
-          # ARM32 Linux hard-float (Raspberry Pi OS 32-bit, older ARM boards)
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-gnueabihf
-            cross: true
-          # ARM32 Linux static binary (OpenWrt-style routers)
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-musleabihf
-            cross: true
-          # Apple silicon
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          # Intel macOS
-          - os: macos-13
-            target: x86_64-apple-darwin
-          # Windows
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            test: true
-
-    runs-on: ${{ matrix.os }}
+  # One Linux job builds every Linux target (x86_64, ARM64, ARM32, gnu + musl)
+  # and runs the test suite on the host target.
+  linux:
+    name: Linux (x86_64 + ARM64 + ARM32, gnu + musl)
+    runs-on: ubuntu-latest
     env:
-      # Keep CI logs to errors only so they stay short and never get truncated
       RUSTFLAGS: -Awarnings
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
       - name: Install system packages
-        if: matrix.packages
-        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross (ARM cross builds)
+        run: cargo install cross --locked
+
+      - name: Test (host)
+        run: cargo test --release
+
+      - name: Build all Linux targets
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl \
+                   aarch64-unknown-linux-gnu aarch64-unknown-linux-musl \
+                   armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf; do
+            if [ "$t" = "x86_64-unknown-linux-gnu" ] || [ "$t" = "x86_64-unknown-linux-musl" ]; then
+              cargo build --release --target "$t"
+            else
+              cross build --release --target "$t"
+            fi
+            mkdir -p "dist/$t"
+            cp "target/$t/release/rtp2httpd" "dist/$t/"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtp2httpd-linux
+          path: dist
+          if-no-files-found: error
+
+  # One macOS job builds both Apple silicon and Intel.
+  macos:
+    name: macOS (ARM64 + Intel)
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: -Awarnings
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Install cross (ARM64 Linux cross builds)
-        if: matrix.cross
-        run: cargo install cross --locked
-
-      - name: Build
-        working-directory: ${{ github.workspace }}
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+      - name: Build both macOS targets
         shell: bash
+        run: |
+          set -e
+          mkdir -p dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$t"
+            mkdir -p "dist/$t"
+            cp "target/$t/release/rtp2httpd" "dist/$t/"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtp2httpd-macos
+          path: dist
+          if-no-files-found: error
+
+  # Windows (MSVC) with the test suite.
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -Awarnings
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Test
-        if: matrix.test
         run: cargo test --release
         shell: bash
 
-      - name: Prepare artifact name
-        if: runner.os != 'Windows'
-        run: echo "ARTIFACT=rtp2httpd" >> $GITHUB_ENV
+      - name: Build
+        run: cargo build --release
         shell: bash
-      - name: Prepare artifact name (Windows)
-        if: runner.os == 'Windows'
-        run: echo "ARTIFACT=rtp2httpd.exe" >> $env:GITHUB_ENV
-        shell: pwsh
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: rtp2httpd-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/${{ env.ARTIFACT }}
+          name: rtp2httpd-windows
+          path: target/release/rtp2httpd.exe
           if-no-files-found: error

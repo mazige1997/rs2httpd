@@ -634,16 +634,16 @@ mod tests {
     #[test]
     fn resolve_components() {
         let c = ctx("20250930150000", "20250930160000", 8 * 3600);
-        // "|UTC" forces UTC rendering like the C implementation; without it the
-        // component pattern renders the local clock face.
+        // "${}" uses the LONG component names (like the C implementation and
+        // the documented catchup-source syntax); "|UTC" forces UTC rendering.
         let out = url_template_resolve(
-            "http://h/live/{(b)yyyyMMddTHHmmssZ|UTC}/{(e)yyyyMMddTHHmmssZ|UTC}.m3u8",
+            "http://h/live/${(b)yyyyMMddTHHmmssZ|UTC}/${(e)yyyyMMddTHHmmssZ|UTC}.m3u8",
             &c,
         )
         .unwrap();
         assert_eq!(out, "http://h/live/20250930T070000Z/20250930T080000Z.m3u8");
-        // Default (no |UTC) renders the local clock face: 15:00 +08.
-        let out = url_template_resolve("http://h/live/{(b)yyyyMMddTHHmmssZ}.ts", &c).unwrap();
+        // Without "|UTC" the local clock face is rendered: 15:00 +08.
+        let out = url_template_resolve("http://h/live/${(b)yyyyMMddTHHmmssZ}.ts", &c).unwrap();
         assert_eq!(out, "http://h/live/20250930T150000Z.ts");
     }
 
