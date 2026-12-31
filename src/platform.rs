@@ -213,8 +213,8 @@ pub fn platform_set_parent_death_signal(sig: i32) {
 pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option<&std::net::IpAddr>, ifindex: u32) -> i32 {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_vendor = "apple"))]
     unsafe {
+        #[allow(unused_imports)]
         use std::os::unix::io::AsRawFd;
-        let _ = AsRawFd::as_raw_fd;
         match group {
             std::net::SocketAddr::V4(g4) => {
                 // SSM join (Linux modern API)

@@ -170,7 +170,9 @@ fn handle_unix_client(stream: tokio::net::UnixStream) {
         }
         // Build a Connection-like context without a real TCP fd: respond via
         // a connection with fd -2 (unix). Responses are written directly.
-        let head_end = crate::http::find_headers_end_offset(&buf).unwrap_or(buf.len());
+        let head_end = crate::http::find_headers_end_offset(&buf)
+            .map(|(offset, _total)| offset)
+            .unwrap_or(buf.len());
         let raw = buf[..head_end].to_vec();
         let mut req = crate::http::HttpRequest::new();
         if let Ok(Some((consumed, method, path, _, headers))) = crate::http::phr_parse_request_head(&raw) {

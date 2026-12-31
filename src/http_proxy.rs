@@ -90,26 +90,42 @@ pub fn build_upstream_request(
 }
 
 /// Connect to the upstream host honoring the configured interface.
+/// Mirrors upstream_connect_next: create the socket, bind to the interface
+/// BEFORE connecting (so source address/route selection is correct), then
+/// try each resolved address until one succeeds.
 fn connect_upstream(host: &str, port: u16, ifname: Option<&str>) -> Result<StdTcpStream, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
     let mut last_err = String::from("no addresses");
     for addr in addrs {
-        match StdTcpStream::connect_timeout(&addr, Duration::from_secs(HTTP_PROXY_CONNECT_TIMEOUT_SEC)) {
-            Ok(s) => {
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_read_timeout(Some(Duration::from_secs(HTTP_PROXY_IO_TIMEOUT_SEC)));
-                let _ = s.set_write_timeout(Some(Duration::from_secs(HTTP_PROXY_IO_TIMEOUT_SEC)));
-                #[cfg(unix)]
-                if let Some(ifn) = ifname.filter(|i| !i.is_empty()) {
-                    crate::utils::bind_to_upstream_interface(
-                        std::os::unix::io::AsRawFd::as_raw_fd(&s),
-                        Some(ifn),
-                    );
-                }
-                return Ok(s);
+        let sock = match Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        #[cfg(unix)]
+        if let Some(ifn) = ifname.filter(|i| !i.is_empty()) {
+            {
+                use std::os::unix::io::AsRawFd;
+                crate::utils::bind_to_upstream_interface(sock.as_raw_fd(), Some(ifn));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = ifname;
+        sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+        match sock.connect_timeout(&addr.into(), Duration::from_secs(HTTP_PROXY_CONNECT_TIMEOUT_SEC)) {
+            Ok(()) => {
+                sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+                let stream: StdTcpStream = sock.into();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(HTTP_PROXY_IO_TIMEOUT_SEC)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(HTTP_PROXY_IO_TIMEOUT_SEC)));
+                return Ok(stream);
             }
             Err(e) => last_err = e.to_string(),
         }

@@ -186,20 +186,20 @@ fn reap_workers() {
                 s.workers[idx].pid = 0;
                 s.workers[idx].exited = !s.workers[idx].retiring;
                 let exited = s.workers[idx].exited;
-                if libc::WIFEXITED(status_val as u32) {
+                if libc::WIFEXITED(status_val) {
                     logger(
                         log_level,
                         &format!(
                             "Worker {idx} (pid {pid}) exited with status {}",
-                            libc::WEXITSTATUS(status_val as u32)
+                            libc::WEXITSTATUS(status_val)
                         ),
                     );
-                } else if libc::WIFSIGNALED(status_val as u32) {
+                } else if libc::WIFSIGNALED(status_val) {
                     logger(
                         log_level,
                         &format!(
                             "Worker {idx} (pid {pid}) killed by signal {}",
-                            libc::WTERMSIG(status_val as u32)
+                            libc::WTERMSIG(status_val)
                         ),
                     );
                 }

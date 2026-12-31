@@ -145,7 +145,7 @@ fn send_igmp_rejoin(group: &SocketAddr) {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: 0,
             sin_addr: libc::in_addr {
-                s_addr: u32::from(dst).to_be(),
+                s_addr: u32::from_be_bytes(dst.octets()),
             },
             sin_zero: [0; 8],
         };
