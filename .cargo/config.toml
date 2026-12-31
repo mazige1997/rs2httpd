@@ -1,0 +1,5 @@
+# Windows development configuration: link the gnullvm target with the
+# rust-lld driver shipped by the toolchain (no external mingw binutils
+# required). Unix targets are unaffected.
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld"
