@@ -1511,7 +1511,7 @@ mod tests {
         let mut d = crate::http_chunked::ChunkedDecoder::new();
         let data = b"5\r\nhello\r\n0\r\n\r\n";
         let mut emitted = Vec::new();
-        let r = crate::http_chunked::feed(&mut d, data, |chunk| {
+        let r = crate::http_chunked::feed(&mut d, data, &mut |chunk| {
             emitted.extend_from_slice(chunk);
             0
         });
