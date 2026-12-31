@@ -249,20 +249,14 @@ impl SendQueue {
             return SendStatus::Ok(0);
         }
 
+        // libc >= 0.2.192 exposes private padding fields on Linux's msghdr,
+        // so construct via zeroed() and set only the used fields (the rest
+        // stay 0: no name, no control data, no flags — same as before).
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iovecs.as_mut_ptr();
+        msg.msg_iovlen = iovecs.len() as _;
         let sent = unsafe {
-            libc::sendmsg(
-                fd,
-                &(libc::msghdr {
-                    msg_name: std::ptr::null_mut(),
-                    msg_namelen: 0,
-                    msg_iov: iovecs.as_mut_ptr(),
-                    msg_iovlen: iovecs.len() as _,
-                    msg_control: std::ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                }) as *const libc::msghdr,
-                libc::MSG_DONTWAIT | crate::platform::msg_nosignal_flag(),
-            )
+            libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | crate::platform::msg_nosignal_flag())
         };
 
         if sent < 0 {
