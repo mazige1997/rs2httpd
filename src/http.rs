@@ -1474,7 +1474,7 @@ mod tests {
     #[test]
     fn label_find_strip() {
         let mut u = "rtp://1.2.3.4:5000$cctv1".to_string();
-        assert_eq!(http_find_url_label(&u), Some(19));
+        assert_eq!(http_find_url_label(&u), Some(18));
         http_strip_url_label(&mut u);
         assert_eq!(u, "rtp://1.2.3.4:5000");
         let mut p = "x${a}".to_string();

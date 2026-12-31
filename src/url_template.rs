@@ -634,13 +634,24 @@ mod tests {
     #[test]
     fn resolve_components() {
         let c = ctx("20250930150000", "20250930160000", 8 * 3600);
-        let out = url_template_resolve("http://h/live/{(b)yyyyMMddTHHmmssZ}/{(e)yyyyMMddTHHmmssZ}.m3u8", &c).unwrap();
+        // "|UTC" forces UTC rendering like the C implementation; without it the
+        // component pattern renders the local clock face.
+        let out = url_template_resolve(
+            "http://h/live/{(b)yyyyMMddTHHmmssZ|UTC}/{(e)yyyyMMddTHHmmssZ|UTC}.m3u8",
+            &c,
+        )
+        .unwrap();
         assert_eq!(out, "http://h/live/20250930T070000Z/20250930T080000Z.m3u8");
+        // Default (no |UTC) renders the local clock face: 15:00 +08.
+        let out = url_template_resolve("http://h/live/{(b)yyyyMMddTHHmmssZ}.ts", &c).unwrap();
+        assert_eq!(out, "http://h/live/20250930T150000Z.ts");
     }
 
     #[test]
     fn resolve_keywords() {
-        let c = ctx("1696089600", "1696093200", 0);
+        let mut c = ctx("1696089600", "1696093200", 0);
+        // {timestamp} is the current epoch (KEYWORD_NOW_EPOCH in the C code)
+        c.now_utc = 1696089600;
         let out = url_template_resolve("http://h/{timestamp}?duration={duration}", &c).unwrap();
         assert_eq!(out, format!("http://h/1696089600?duration=3600"));
     }

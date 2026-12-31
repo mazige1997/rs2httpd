@@ -288,19 +288,17 @@ fn parse_rtp_url_components(url_part: &str) -> Result<RtpUrlComponents, ()> {
     // Accept a trailing slash
     let main_part = main_part.strip_suffix('/').unwrap_or(main_part);
 
-    let (source_part, multicast_part) = match main_part.rfind('@') {
+    // udpxy-style URL: <multicast_ip>:<mcast_port>[@<source_ip>:<source_port>]
+    let (multicast_part, source_part) = match main_part.find('@') {
         Some(i) => (&main_part[..i], &main_part[i + 1..]),
-        None => ("", main_part),
+        None => (main_part, ""),
     };
 
-    let mut multicast_part = multicast_part;
     if !source_part.is_empty() {
         let (addr, port) = parse_address_port(source_part)?;
         components.source_addr = addr;
         components.source_port = port;
         components.has_source = true;
-    } else {
-        multicast_part = main_part;
     }
 
     if multicast_part.is_empty() {

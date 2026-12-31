@@ -6,6 +6,10 @@ description = "Multicast RTP/RTSP to HTTP streaming proxy (Rust port of rtp2http
 license = "GPL-2.0"
 build = "build.rs"
 
+[[bin]]
+name = "rtp2httpd"
+path = "src/main.rs"
+
 [dependencies]
 libc = "0.2"
 socket2 = { version = "0.5", features = ["all"] }
