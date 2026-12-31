@@ -480,3 +480,8 @@ pub fn platform_set_tcp_keepalive(fd: i32, idle_sec: i32, interval_sec: i32, cou
 
 /// IPOPT_RA router-alert option value.
 pub const IPOPT_RA: u8 = 0x94;
+
+/// RFC 3493 IPv6 socket option constants. Linux's libc crate does not
+/// export IPV6_JOIN_GROUP/IPV6_LEAVE_GROUP names, so define them locally.
+/// IPV6_JOIN_GROUP == IPV6_ADD_MEMBERSHIP == 20, IPV6_LEAVE_GROUP == 21.
+const IPV6_JOIN_GROUP: libc::c_int = 20;

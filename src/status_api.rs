@@ -186,7 +186,7 @@ fn read_ip(bytes: &[u8]) -> String {
 fn lock_guard(guard: &std::sync::atomic::AtomicU32) {
     let pid = std::process::id();
     loop {
-        let mut expected = 0u32;
+        let expected = 0u32;
         match guard.compare_exchange_weak(
             expected,
             pid,
@@ -201,7 +201,7 @@ fn lock_guard(guard: &std::sync::atomic::AtomicU32) {
 
 fn unlock_guard(guard: &std::sync::atomic::AtomicU32) {
     let pid = std::process::id();
-    let mut expected = pid;
+    let expected = pid;
     let _ = guard.compare_exchange(
         expected,
         0,

@@ -63,7 +63,7 @@ fn join_socket(service: &Service, is_fec: bool) -> Option<i32> {
     };
     let socket = socket2::Socket::from(socket);
 
-    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
     let _ = socket.set_reuse_address(true);
     let _ = crate::platform::set_socket_rcvbuf(socket.as_raw_fd(), cfg.udp_rcvbuf_size);
 

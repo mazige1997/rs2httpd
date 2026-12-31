@@ -1270,6 +1270,7 @@ pub async fn connection_read_task(conn: Arc<Mutex<Connection>>, mut stream: toki
 #[cfg(unix)]
 pub async fn connection_write_task(conn: Arc<Mutex<Connection>>, dup_fd: i32) {
     use tokio::io::unix::AsyncFd;
+    use std::os::unix::io::FromRawFd;
 
     let notify = crate::worker::write_notify_for(conn.lock().unwrap().id);
     let async_fd = match AsyncFd::with_interest(

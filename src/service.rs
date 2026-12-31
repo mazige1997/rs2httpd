@@ -525,7 +525,7 @@ fn parse_seek_mode_value(value: &str, seek: &mut SeekConfig) {
         return;
     }
     let inner_all = &rest[1..];
-    let close = match inner_all.rfind(')') {
+    let _close = match inner_all.rfind(')') {
         Some(c) if c == inner_all.len() - 1 => c,
         Some(_) => {
             logger(
@@ -1218,7 +1218,7 @@ fn query_has_param(query: &str, param: &QueryParam, end: Option<usize>) -> bool 
 /// Merge query strings (without the leading '?') with override semantics.
 fn merge_query_strings(base_query: &str, override_query: &str) -> String {
     let mut out = String::new();
-    let mut append = |param: &QueryParam, out: &mut String| {
+    let append = |param: &QueryParam, out: &mut String| {
         if !out.is_empty() {
             out.push('&');
         }

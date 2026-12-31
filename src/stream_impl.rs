@@ -38,7 +38,6 @@ pub fn context_init_for_worker(
     status_index: i32,
     is_snapshot: bool,
 ) -> Result<(), ()> {
-    let cfg = config::config();
     conn.stream.start_time = get_time_ms();
     conn.stream.last_startup_flush = get_time_ms();
     conn.stream.status_index = status_index;
@@ -115,7 +114,6 @@ fn spawn_fcc_session(conn: &mut Connection, service: Service, status_index: i32)
         None => return,
     };
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::unbounded_channel();
-    let aborted = Arc::new(AtomicBool::new(false));
     // Share the abort flag with the connection via the worker registry check
     conn.stream.fcc.initialized = true;
 

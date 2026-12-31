@@ -8,7 +8,7 @@
 use crate::config;
 use crate::status;
 use crate::utils::{logger, worker_id, LogLevel};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const BUFFER_POOL_ALIGNMENT: usize = 64;
@@ -768,7 +768,7 @@ pub fn buffer_ref_view(r#ref: &BufferRef) -> Option<BufferRef> {
 pub fn buffer_ref_snapshot(r#ref: &BufferRef) {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     unsafe {
-        if r#ref.0.data_size == 0 {
+        if r#ref.payload_len() == 0 {
             return;
         }
         // Views and already-snapshotted buffers are skipped
@@ -786,14 +786,14 @@ pub fn buffer_ref_snapshot(r#ref: &BufferRef) {
             return;
         }
         let mut written = 0usize;
-        while written < r#ref.0.data_size {
+        while written < r#ref.payload_len() {
             let data = r#ref.visible();
             let n = libc::write(
                 fd,
                 data.as_ptr().add(written) as *const libc::c_void,
                 data.len() - written,
             );
-            if n < 0 && *libc::__errno_location() == libc::EINTR {
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             if n <= 0 {

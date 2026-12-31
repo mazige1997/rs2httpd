@@ -114,7 +114,7 @@ fn finish(completion: Completion, path: Option<&std::path::Path>) {
 fn open_fetched_file(path: &std::path::Path) -> Option<(i32, usize)> {
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
+        use std::os::unix::io::IntoRawFd;
         match std::fs::File::open(path) {
             Ok(f) => {
                 let meta = match f.metadata() {

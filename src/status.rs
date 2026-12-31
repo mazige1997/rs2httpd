@@ -391,7 +391,6 @@ pub fn status_init() -> bool {
     STATUS_PROCESS_PID.store(std::process::id(), Ordering::SeqCst);
 
     // Allocate zero-filled shared memory
-    let layout = std::alloc::Layout::new::<StatusShared>();
     #[cfg(unix)]
     let shared: &'static mut StatusShared = unsafe {
         let ptr = libc::mmap(
@@ -607,7 +606,7 @@ fn lock_shared_guard(guard: &AtomicU32) {
 }
 
 fn unlock_shared_guard(guard: &AtomicU32, owner_pid: u32) {
-    let mut expected_owner = owner_pid;
+    let expected_owner = owner_pid;
     let _ = guard.compare_exchange(
         expected_owner,
         0,

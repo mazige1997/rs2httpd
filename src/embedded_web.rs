@@ -4,10 +4,10 @@
 use crate::config;
 use crate::connection::Connection;
 use crate::http::{
-    connection_queue_output_and_flush, http_build_etag_headers, http_check_etag_and_send_304, http_send_body,
+    http_build_etag_headers, http_check_etag_and_send_304, http_send_body,
     http_send_404, http_send_500, http_url_encode, send_http_headers, HttpStatus,
 };
-use crate::utils::{json_escape_string, logger, LogLevel};
+use crate::utils::json_escape_string;
 
 pub mod data {
     include!("embedded_web_data.rs");

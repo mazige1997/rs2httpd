@@ -219,8 +219,6 @@ fn unix_route_simple(req: &crate::http::HttpRequest) -> String {
 
 fn accept_stream(stream: tokio::net::TcpStream, addr: crate::connection::ClientAddr) {
     #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-    #[cfg(unix)]
     let fd: i32 = {
         use std::os::unix::io::AsRawFd;
         stream.as_raw_fd()
@@ -246,7 +244,6 @@ use std::os::unix::io::AsRawFd;
     #[cfg(not(unix))]
     let dup_fd = -1;
 
-    let ws = worker_state();
     let conn_for_read = conn_arc.clone();
     let conn_for_write = conn_arc.clone();
 
@@ -596,7 +593,6 @@ pub async fn run_worker(listen_addrs: Vec<crate::config::BindAddr>) -> i32 {
         let notif_fd = status::status_worker_take_notif_fd();
         if notif_fd >= 0 {
             tokio::spawn(async move {
-                use std::os::fd::FromRawFd;
                 let mut buf = [0u8; 256];
                 loop {
                     let n = unsafe { libc::read(notif_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };

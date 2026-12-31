@@ -2,8 +2,6 @@
 //! Streams an upstream HTTP resource to the client, applying M3U/HLS/HTML
 //! rewriting, redirect following and backpressure.
 
-use crate::buffer_pool::BufferRef;
-
 use crate::config;
 use crate::connection::Connection;
 use crate::http::{

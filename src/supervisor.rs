@@ -108,7 +108,7 @@ fn spawn_worker(worker_idx: usize, listen_addrs: Arc<Vec<BindAddr>>) -> bool {
                 crate::status::status_worker_init();
                 crate::pid_file::pid_file_close_in_worker();
                 crate::platform::platform_set_parent_death_signal(libc::SIGTERM);
-                if unsafe { libc::getppid() } != supervisor_pid() {
+                if libc::getppid() != supervisor_pid() {
                     std::process::exit(1);
                 }
                 let code = crate::run_worker_process((*listen_addrs).clone());

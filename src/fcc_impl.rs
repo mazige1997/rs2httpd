@@ -4,16 +4,14 @@
 //! Telecom/ZTE and Huawei FCC protocols: signal-channel request, unicast RTP
 //! on the media socket, and seamless handover to multicast on sync.
 
-use crate::buffer_pool::{buffer_pool_alloc, BufferRef, BUFFER_POOL_BUFFER_SIZE};
 use crate::config;
 use crate::fcc::{FccSession, FccState, FccStatus, FccType};
 use crate::multicast::{mcast_key_from_service, McastKey};
-use crate::rtp_payload::{rtp_get_payload, rtp_get_seqn, RTP_RET_FEC, RTP_RET_NON_RTP, RTP_RET_RTP};
+use crate::rtp_payload::{rtp_get_payload, RTP_RET_FEC};
 use crate::status::{self, ClientState};
-use crate::utils::{get_time_ms, get_realtime_ms, logger, LogLevel};
-use std::net::{SocketAddr, UdpSocket};
+use crate::utils::{get_time_ms, logger, LogLevel};
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
 use tokio::net::UdpSocket as TokioUdpSocket;
 
 pub const FCC_CONNECT_TIMEOUT_MS: i64 = 5000;
@@ -22,6 +20,7 @@ pub const FCC_MCAST_WAIT_TIMEOUT_MS: i64 = 2000;
 
 /// FCC protocol request building for Telecom/ZTE (fcc_telecom.c).
 pub mod telecom {
+    #[allow(unused_imports)]
     use super::*;
 
     /// Build the FCC join request for the Telecom protocol.
@@ -98,6 +97,7 @@ pub mod telecom {
 
 /// FCC protocol handling for Huawei (fcc_huawei.c).
 pub mod huawei {
+    #[allow(unused_imports)]
     use super::*;
 
     /// Build the Huawei FCC request (binary protocol).
