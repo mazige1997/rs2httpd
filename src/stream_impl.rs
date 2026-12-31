@@ -54,15 +54,7 @@ pub fn context_init_for_worker(
             status::status_update_client_state(status_index, ClientState::Connecting);
 
             // FCC fast path when configured
-            if let Some(fcc_addr) = service.fcc_addr {
-                conn.stream.fcc = FccSession {
-                    initialized: true,
-                    server: Some(fcc_addr),
-                    mcast_group: service.addr,
-                    fcc_type: service.fcc_type,
-                    state: FccState::Init,
-                    ..FccSession::default()
-                };
+            if service.fcc_addr.is_some() {
                 spawn_fcc_session(conn, service.clone(), status_index);
                 return Ok(());
             }
@@ -114,53 +106,61 @@ fn spawn_fcc_session(conn: &mut Connection, service: Service, status_index: i32)
         None => return,
     };
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::unbounded_channel();
-    // Share the abort flag with the connection via the worker registry check
-    conn.stream.fcc.initialized = true;
+    let (first_seq_tx, first_seq_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Shared FCC session: the FCC task, the stream context and the multicast
+    // delivery path (transition buffer) all operate on the same state.
+    let fcc_shared: crate::fcc::SharedFcc = Arc::new(Mutex::new(FccSession {
+        initialized: true,
+        fcc_type: service.fcc_type,
+        server: service.fcc_addr,
+        mcast_group: service.addr,
+        state: FccState::Init,
+        status_index,
+        mcast_first_seq_tx: Some(first_seq_tx),
+        ..FccSession::default()
+    }));
+    conn.stream.fcc = Some(fcc_shared.clone());
 
     // The FCC task delivers unicast payloads into the connection queue
     let deliver_conn = conn_arc.clone();
+    let aborted_flag = Arc::new(AtomicBool::new(false));
+    let aborted_for_task = aborted_flag.clone();
+    let svc = service.clone();
+    let ifname = svc.ifname.clone();
+    let ifname_fcc = svc.ifname_fcc.clone();
     tokio::spawn(async move {
-        let mut deliver = |payload: &[u8], origin: StreamMediaOrigin| -> i64 {
+        // The closure owns its connection handle so it can be boxed as 'static
+        let deliver_conn_owned = deliver_conn.clone();
+        let mut deliver = move |payload: &[u8], origin: StreamMediaOrigin| -> i64 {
             let _ = origin;
-            let mut c = deliver_conn.lock().unwrap();
+            let mut c = deliver_conn_owned.lock().unwrap();
             if !c.headers_sent {
                 crate::stream::stream_send_http_headers(&mut c, "video/mp2t", None);
             }
             if c.queue_output(Some(payload)) {
-                crate::worker::notify_write_by_conn(&deliver_conn);
+                crate::worker::notify_write_by_conn(&deliver_conn_owned);
                 payload.len() as i64
             } else {
                 -1
             }
         };
 
-        // The service needs cloning into the task
-        let svc = service.clone();
-        let mut fcc = FccSession {
-            initialized: true,
-            fcc_type: svc.fcc_type,
-            server: svc.fcc_addr,
-            mcast_group: svc.addr,
-            ..FccSession::default()
-        };
-        let aborted_flag = Arc::new(AtomicBool::new(false));
-        let aborted_for_task = aborted_flag.clone();
-        let code = crate::fcc_impl::fcc_session_run(
-            svc.clone(),
-            &mut fcc,
-            &mut deliver,
+        let _ = crate::fcc_impl::fcc_session_run(
+            conn_arc.clone(),
+            ifname,
+            ifname_fcc,
+            fcc_shared,
+            Box::new(deliver),
             switch_tx,
-            status_index,
+            first_seq_rx,
             aborted_for_task,
         )
         .await;
 
-        // Hand over to multicast
-        if code == 0 {
-            if let Some(key) = mcast_key_from_service(&svc) {
-                if let Some(_k) = switch_rx.recv().await {
-                    let _ = key;
-                }
+        // Hand over to multicast once the FCC task signals the switch
+        if mcast_key_from_service(&svc).is_some() {
+            if switch_rx.recv().await.is_some() {
                 let conn_arc2 = crate::worker::get_connection_arc(conn_id);
                 if let Some(ca) = conn_arc2 {
                     let mut c = ca.lock().unwrap();
@@ -170,7 +170,9 @@ fn spawn_fcc_session(conn: &mut Connection, service: Service, status_index: i32)
                         .unwrap()
                         .join(ca.clone(), &svc);
                     if let Some(sub) = sub_id {
-                        c.stream.mcast_key = Some(key);
+                        if let Some(key) = mcast_key_from_service(&svc) {
+                            c.stream.mcast_key = Some(key);
+                        }
                         c.stream.mcast_subscriber_id = sub;
                     }
                 }
@@ -382,14 +384,17 @@ pub fn stream_tick(conn_arc: &Arc<Mutex<Connection>>, now: i64) {
     }
 
     // Snapshot timeout: fall back to streaming
+    // (snapshot_fallback_to_streaming — give up the capture and keep the
+    // stream running instead of failing the request)
     if conn.stream.snapshot.active()
         && conn.stream.snapshot.jpeg.is_none()
         && now - ctx_start > 8_000
     {
-        // Snapshot could not complete; close with 503
-        if !conn.headers_sent {
-            crate::http::http_send_503(&mut conn);
-        }
+        logger(
+            LogLevel::Warn,
+            &format!("Snapshot: Timeout waiting for I-frame ({} ms)", now - ctx_start),
+        );
+        conn.stream.snapshot.capture_requested = false;
     }
 }
 

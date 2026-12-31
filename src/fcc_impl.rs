@@ -1,385 +1,1121 @@
 //! FCC session implementation (port of src/fcc.c, fcc_telecom.c,
-//! fcc_huawei.c).
+//! fcc_huawei.c) — full RTCP-based protocol state machine.
 //!
-//! Telecom/ZTE and Huawei FCC protocols: signal-channel request, unicast RTP
-//! on the media socket, and seamless handover to multicast on sync.
+//! Telecom/ZTE (FMT 2/3/4/5) and Huawei (FMT 5/6/8/9/12) protocols: binary
+//! RTCP feedback signaling, unicast RTP on the media socket, NAT traversal,
+//! server redirects, termination packets and the unicast->multicast
+//! transition buffer.
 
 use crate::config;
-use crate::fcc::{FccSession, FccState, FccStatus, FccType};
-use crate::multicast::{mcast_key_from_service, McastKey};
-use crate::rtp_payload::{rtp_get_payload, RTP_RET_FEC};
+use crate::connection::Connection;
+use crate::fcc::{
+    build_fcc_nat_pk_huawei, FCC_PK_LEN_NAT_HUAWEI, build_fcc_request_pk_huawei, build_fcc_request_pk_telecom,
+    build_fcc_term_pk_huawei, build_fcc_term_pk_telecom, is_rtcp_packet, FccSession, FccState,
+    FccType, SharedFcc, FCC_MAX_REDIRECTS, FCC_TIMEOUT_SIGNALING_MS, FCC_TIMEOUT_SYNC_WAIT_MS,
+    FCC_TIMEOUT_UNICAST_MS, FCC_TIMEOUT_UNICAST_TAIL_MS,
+};
+use crate::multicast::McastKey;
 use crate::status::{self, ClientState};
+use crate::stream::StreamMediaOrigin;
 use crate::utils::{get_time_ms, logger, LogLevel};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::sync::mpsc::UnboundedReceiver;
 
-pub const FCC_CONNECT_TIMEOUT_MS: i64 = 5000;
-pub const FCC_UNICAST_TIMEOUT_MS: i64 = 1000;
-pub const FCC_MCAST_WAIT_TIMEOUT_MS: i64 = 2000;
+/// Deliver closure: forwards unicast payload bytes into the client stream.
+pub type DeliverFn = Box<dyn FnMut(&[u8], StreamMediaOrigin) -> i64 + Send>;
 
-/// FCC protocol request building for Telecom/ZTE (fcc_telecom.c).
-pub mod telecom {
-    #[allow(unused_imports)]
-    use super::*;
+fn status_state_for(state: FccState) -> ClientState {
+    match state {
+        FccState::Init => ClientState::FccInit,
+        FccState::Requested => ClientState::FccRequested,
+        FccState::UnicastPending => ClientState::FccUnicastPending,
+        FccState::UnicastActive => ClientState::FccUnicastActive,
+        FccState::McastRequested => ClientState::FccMcastRequested,
+        FccState::McastActive => ClientState::FccMcastActive,
+        FccState::Error => ClientState::Error,
+    }
+}
 
-    /// Build the FCC join request for the Telecom protocol.
-    /// Format (from the reverse-engineered protocol):
-    /// "GET /fcc?grpid=... HTTP/1.1"-style request over UDP.
-    pub fn build_request(
-        mcast_group: &str,
-        mcast_port: u16,
-        local_ip: u32,
-        local_port: u16,
-        sequence: u32,
-    ) -> Vec<u8> {
-        let body = format!(
-            "GET /fcc HTTP/1.1\r\n\
-             X-RTP-SEQ: {}\r\n\
-             X-Client-IP: {}.{}.{}.{}\r\n\
-             X-Client-Port: {}\r\n\
-             X-Group-IP: {}\r\n\
-             X-Group-Port: {}\r\n\r\n",
-            sequence,
-            (local_ip >> 24) & 0xFF,
-            (local_ip >> 16) & 0xFF,
-            (local_ip >> 8) & 0xFF,
-            local_ip & 0xFF,
-            local_port,
-            mcast_group,
-            mcast_port
+/// Set the session state and update the client status (fcc_session_set_state).
+fn set_state(fcc: &mut FccSession, new_state: FccState, reason: &str) {
+    if fcc.state == new_state {
+        return;
+    }
+    logger(
+        LogLevel::Debug,
+        &format!("FCC State: {:?} -> {:?} ({reason})", fcc.state, new_state),
+    );
+    fcc.state = new_state;
+    status::status_update_client_state(fcc.status_index, status_state_for(new_state));
+}
+
+/// Send the same datagram three times like C sendto_triple().
+async fn sendto_triple(sock: &TokioUdpSocket, buf: &[u8], addr: SocketAddr) -> bool {
+    for _ in 0..3 {
+        if sock.send_to(buf, addr).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bind within the configured FCC port range, random start offset like
+/// fcc_try_bind_port_range(). paired_offset=0 binds a single socket,
+/// 1 binds media=port and signal=port+1.
+async fn bind_fcc_sockets(
+    cfg: &config::Config,
+    ifname: Option<&str>,
+    paired_offset: u16,
+) -> Option<(TokioUdpSocket, Option<TokioUdpSocket>, u16)> {
+    fn prepare_socket(s: StdUdpSocket, ifname: Option<&str>) -> Option<TokioUdpSocket> {
+        let _ = s.set_nonblocking(true);
+        #[cfg(unix)]
+        if let Some(ifn) = ifname.filter(|i| !i.is_empty()) {
+            use std::os::unix::io::AsRawFd;
+            crate::utils::bind_to_upstream_interface(s.as_raw_fd(), Some(ifn));
+        }
+        TokioUdpSocket::from_std(s).ok()
+    }
+
+    let min = cfg.fcc_listen_port_min;
+    let max = cfg.fcc_listen_port_max;
+
+    if min <= 0 || max < min {
+        // Ephemeral ports
+        let s = TokioUdpSocket::bind("0.0.0.0:0").await.ok()?;
+        let port = s.local_addr().ok()?.port();
+        return Some((s, None, port));
+    }
+
+    let min = min as u16;
+    let max = (max as u16).saturating_sub(paired_offset);
+    let range = max - min + 1;
+    let start_offset = (get_time_ms().rem_euclid(range as i64)) as u16;
+
+    for i in 0..range {
+        let port = min + ((start_offset + i) % range);
+        let media = match StdUdpSocket::bind(("0.0.0.0", port)) {
+            Ok(s) => s,
+            Err(_) => continue, // EADDRINUSE etc: try the next port
+        };
+        let media = match prepare_socket(media, ifname) {
+            Some(s) => s,
+            None => continue,
+        };
+
+        if paired_offset == 0 {
+            return Some((media, None, port));
+        }
+
+        let signal_port = port + 1;
+        if let Ok(signal) = StdUdpSocket::bind(("0.0.0.0", signal_port)) {
+            if let Some(signal) = prepare_socket(signal, ifname) {
+                return Some((media, Some(signal), port));
+            }
+        }
+    }
+    logger(
+        LogLevel::Error,
+        &format!("FCC: Unable to bind sockets within port range {min}-{max}"),
+    );
+    None
+}
+
+fn server_ip_v4(server: &SocketAddr) -> Ipv4Addr {
+    match server.ip() {
+        std::net::IpAddr::V4(v4) => v4,
+        _ => Ipv4Addr::UNSPECIFIED,
+    }
+}
+
+/// Handle a Telecom server response (fcc_telecom_handle_server_response).
+/// Returns Ok(true) to repeat the request at a redirected server;
+/// Err(()) signals a fallback to multicast was performed.
+async fn telecom_handle_response(
+    fcc_shared: &SharedFcc,
+    signal_sock: &TokioUdpSocket,
+    server: &mut SocketAddr,
+    buf: &[u8],
+) -> Result<bool, ()> {
+    if buf.len() < 12 {
+        logger(
+            LogLevel::Warn,
+            &format!("FCC Telecom: response too short ({} bytes)", buf.len()),
         );
-        body.into_bytes()
+        return Ok(false);
+    }
+    let fmt = buf[0] & 0x1F;
+
+    if fmt == crate::fcc::FCC_FMT_TELECOM_SYN {
+        if handle_sync_notification(fcc_shared, 0) {
+            return Err(());
+        }
+        return Ok(false);
+    }
+    if fmt != crate::fcc::FCC_FMT_TELECOM_RESP {
+        logger(LogLevel::Debug, &format!("FCC (Telecom): Unrecognized FMT: {fmt}"));
+        return Ok(false);
+    }
+    // FMT 3 - Server Response: needs FCI fields up to offset 35
+    if buf.len() < 36 {
+        logger(
+            LogLevel::Warn,
+            &format!("FCC Telecom: FMT 3 response too short ({} bytes, need 36)", buf.len()),
+        );
+        return Ok(false);
+    }
+    {
+        let mut fcc = fcc_shared.lock().unwrap();
+        if fcc.state != FccState::Requested {
+            return Ok(false);
+        }
+        if buf[1] != 205 {
+            logger(
+                LogLevel::Debug,
+                &format!("FCC (Telecom): Unrecognized payload type: {}", buf[1]),
+            );
+            return Ok(false);
+        }
     }
 
-    /// Parse the FCC server response; returns (session_id, redirect_port, ok).
-    pub fn parse_response(data: &[u8]) -> Option<(u32, u16, bool)> {
-        let text = std::str::from_utf8(data).ok()?;
-        let ok = text.contains("200");
-        if !ok {
-            return Some((0, 0, false));
-        }
-        // Session id
-        let session_id = text
-            .lines()
-            .find_map(|l| {
-                let lower = l.to_ascii_lowercase();
-                if lower.starts_with("x-session-id:") {
-                    l[13..].trim().parse::<u32>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        // Redirect port for unicast RTP
-        let port = text
-            .lines()
-            .find_map(|l| {
-                let lower = l.to_ascii_lowercase();
-                if lower.starts_with("x-redirect-port:") || lower.starts_with("x-unicast-port:") {
-                    l[16..].trim().parse::<u16>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        Some((session_id, port, true))
+    let result_code = buf[12];
+    let response_type = buf[13];
+    let new_signal_port = u16::from_be_bytes([buf[14], buf[15]]);
+    let new_media_port = u16::from_be_bytes([buf[16], buf[17]]);
+    let new_fcc_ip = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+
+    logger(
+        LogLevel::Debug,
+        &format!(
+            "FCC Response: FMT=3, result={result_code}, signal_port={new_signal_port}, media_port={new_media_port}"
+        ),
+    );
+
+    if result_code != 0 {
+        logger(
+            LogLevel::Warn,
+            &format!("FCC (Telecom): Server response error code: {result_code}, falling back to multicast"),
+        );
+        fallback_to_multicast(fcc_shared, signal_sock, server, "Server error").await;
+        return Err(());
     }
 
-    /// Parse the switch notification that ends the unicast phase.
-    pub fn parse_switch_notify(data: &[u8]) -> bool {
-        if let Ok(text) = std::str::from_utf8(data) {
-            return text.contains("X-SWITCH") || text.contains("switch");
+    // Update server endpoints if provided
+    let mut signal_port_changed = false;
+    let mut media_port_changed = false;
+    let server_port = server.port();
+    let redirect_ip = if new_fcc_ip != 0 {
+        Ipv4Addr::from(new_fcc_ip)
+    } else {
+        server_ip_v4(server)
+    };
+    let redirect_port = if new_signal_port != 0 {
+        new_signal_port
+    } else {
+        server_port
+    };
+
+    {
+        let mut fcc = fcc_shared.lock().unwrap();
+        if response_type == 3
+            && fcc.redirect_count > 0
+            && redirect_ip == server_ip_v4(server)
+            && redirect_port == server_port
+        {
+            return Ok(false);
         }
+
+        if new_signal_port != 0 && new_signal_port != server_port {
+            *server = SocketAddr::new(server.ip(), new_signal_port);
+            logger(
+                LogLevel::Debug,
+                &format!("FCC (Telecom): Server provided new signal port: {new_signal_port}"),
+            );
+            signal_port_changed = true;
+        }
+
+        if new_media_port != 0 && new_media_port == fcc.client_media_port {
+            // Some servers echo the request's client port instead of announcing
+            // the port they send unicast from — no NAT pinhole can be opened.
+            logger(
+                LogLevel::Warn,
+                &format!(
+                    "FCC (Telecom): Server returned our local port {new_media_port} as media port; a firewall/NAT is likely dropping unicast"
+                ),
+            );
+        } else if new_media_port != 0 && new_media_port != fcc.media_port {
+            fcc.media_port = new_media_port;
+            logger(
+                LogLevel::Debug,
+                &format!("FCC (Telecom): Server provided new media port: {new_media_port}"),
+            );
+            media_port_changed = true;
+        }
+
+        if new_fcc_ip != 0 {
+            fcc.verify_server_ip = true;
+            if Ipv4Addr::from(new_fcc_ip) != server_ip_v4(server) {
+                *server = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::from(new_fcc_ip)), server_port);
+                signal_port_changed = true;
+                media_port_changed = true;
+            }
+        }
+    }
+
+    match response_type {
+        1 => {
+            logger(
+                LogLevel::Info,
+                "FCC (Telecom): Server says no unicast needed, joining multicast",
+            );
+            fallback_to_multicast(fcc_shared, signal_sock, server, "No unicast needed").await;
+            Err(())
+        }
+        2 => {
+            // Normal FCC flow. Punch NAT holes with zero-length packets like
+            // the C implementation.
+            let (hole_target, hole_needed) = {
+                let fcc = fcc_shared.lock().unwrap();
+                (
+                    SocketAddr::new(server.ip(), fcc.media_port),
+                    media_port_changed && fcc.media_port != 0,
+                )
+            };
+            if hole_needed {
+                let _ = signal_sock.send_to(&[], hole_target).await;
+            }
+            if signal_port_changed {
+                let _ = signal_sock.send_to(&[], *server).await;
+            }
+            let mut fcc = fcc_shared.lock().unwrap();
+            fcc.unicast_start_time = get_time_ms();
+            set_state(&mut fcc, FccState::UnicastPending, "Server accepted request");
+            Ok(false)
+        }
+        3 => {
+            let overflow = {
+                let mut fcc = fcc_shared.lock().unwrap();
+                fcc.redirect_count += 1;
+                if fcc.redirect_count > FCC_MAX_REDIRECTS {
+                    logger(
+                        LogLevel::Warn,
+                        &format!(
+                            "FCC (Telecom): Too many redirects ({}), falling back to multicast",
+                            fcc.redirect_count
+                        ),
+                    );
+                    true
+                } else {
+                    logger(
+                        LogLevel::Debug,
+                        &format!(
+                            "FCC (Telecom): Server requests redirection to {redirect_ip}:{redirect_port} (redirect #{})",
+                            fcc.redirect_count
+                        ),
+                    );
+                    set_state(&mut fcc, FccState::Init, "Server redirect");
+                    false
+                }
+            };
+            if overflow {
+                fallback_to_multicast(fcc_shared, signal_sock, server, "Too many redirects").await;
+                return Err(());
+            }
+            Ok(true)
+        }
+        _ => {
+            logger(
+                LogLevel::Warn,
+                &format!("FCC (Telecom): Unsupported type={response_type}, falling back to multicast"),
+            );
+            fallback_to_multicast(fcc_shared, signal_sock, server, "Unsupported type").await;
+            Err(())
+        }
+    }
+}
+
+/// Handle a Huawei server response (fcc_huawei_handle_server_response).
+async fn huawei_handle_response(
+    fcc_shared: &SharedFcc,
+    signal_sock: &TokioUdpSocket,
+    media_sock: Option<&TokioUdpSocket>,
+    server: &mut SocketAddr,
+    buf: &[u8],
+) -> Result<bool, ()> {
+    if buf.len() < 2 {
+        logger(
+            LogLevel::Warn,
+            &format!("FCC (Huawei): response too short for header ({} bytes)", buf.len()),
+        );
+        return Ok(false);
+    }
+    let fmt = buf[0] & 0x1F;
+
+    if fmt == crate::fcc::FCC_FMT_HUAWEI_SYN {
+        if handle_sync_notification(fcc_shared, 0) {
+            return Err(());
+        }
+        return Ok(false);
+    }
+    if fmt != crate::fcc::FCC_FMT_HUAWEI_RESP {
+        logger(LogLevel::Debug, &format!("FCC (Huawei): Unrecognized FMT: {fmt}"));
+        return Ok(false);
+    }
+    {
+        let mut fcc = fcc_shared.lock().unwrap();
+        if fcc.state != FccState::Requested {
+            return Ok(false);
+        }
+        if buf[1] != 205 {
+            logger(
+                LogLevel::Debug,
+                &format!("FCC (Huawei): Unrecognized payload type: {}", buf[1]),
+            );
+            return Ok(false);
+        }
+    }
+
+    if buf.len() < 16 {
+        logger(
+            LogLevel::Warn,
+            &format!(
+                "FCC (Huawei): response too short for result/type fields ({} bytes)",
+                buf.len()
+            ),
+        );
+        return Ok(false);
+    }
+
+    let result_code = buf[12]; // 1 = success
+    let response_type = u16::from_be_bytes([buf[14], buf[15]]);
+
+    if result_code != 1 {
+        logger(
+            LogLevel::Warn,
+            &format!(
+                "FCC (Huawei): Server response error (result={result_code}), falling back to multicast"
+            ),
+        );
+        fallback_to_multicast(fcc_shared, signal_sock, server, "Server error").await;
+        return Err(());
+    }
+
+    match response_type {
+        1 => {
+            logger(
+                LogLevel::Info,
+                "FCC (Huawei): Server says no unicast needed, joining multicast",
+            );
+            fallback_to_multicast(fcc_shared, signal_sock, server, "No unicast needed").await;
+            Err(())
+        }
+        2 => {
+            if buf.len() < 24 {
+                logger(
+                    LogLevel::Warn,
+                    &format!(
+                        "FCC (Huawei): response too short for unicast fields ({} bytes)",
+                        buf.len()
+                    ),
+                );
+                fallback_to_multicast(fcc_shared, signal_sock, server, "Short response").await;
+                return Err(());
+            }
+
+            let first_seq = u16::from_be_bytes([buf[16], buf[17]]);
+            let bitrate_kbps = u16::from_be_bytes([buf[20], buf[21]]);
+
+            if buf.len() >= 36 {
+                let nat_flag = buf[24];
+                let need_nat_traversal = (nat_flag << 2) >> 7; // extract bit 5
+                let server_port = u16::from_be_bytes([buf[26], buf[27]]);
+                let session_id = u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]);
+                let server_ip = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+
+                // Update session state under the guard; the NAT packet is sent
+                // after the guard is released (no guard across await).
+                let nat_send: Option<([u8; FCC_PK_LEN_NAT_HUAWEI], SocketAddr)> = {
+                    let mut fcc = fcc_shared.lock().unwrap();
+                    fcc.session_id = session_id;
+
+                    if need_nat_traversal == 1 && session_id != 0 {
+                        // Update the unicast server IP and media port, then
+                        // punch a NAT hole toward the media endpoint (FMT 12).
+                        if server_ip != 0 {
+                            *server = SocketAddr::new(
+                                std::net::IpAddr::V4(Ipv4Addr::from(server_ip)),
+                                server.port(),
+                            );
+                            fcc.verify_server_ip = true;
+                        }
+                        if server_port != 0 {
+                            fcc.media_port = server_port;
+                        }
+
+                        let nat_pk = build_fcc_nat_pk_huawei(session_id);
+                        let mut media_addr = *server;
+                        if fcc.media_port != 0 {
+                            media_addr = SocketAddr::new(media_addr.ip(), fcc.media_port);
+                        }
+                        Some((nat_pk, media_addr))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((nat_pk, media_addr)) = nat_send {
+                    let nat_sock = media_sock.unwrap_or(signal_sock);
+                    if sendto_triple(nat_sock, &nat_pk, media_addr).await {
+                        logger(LogLevel::Debug, "FCC (Huawei): NAT traversal packet sent");
+                    } else {
+                        logger(LogLevel::Error, "FCC (Huawei): Failed to send NAT packet");
+                    }
+                }
+
+                logger(
+                    LogLevel::Debug,
+                    &format!(
+                        "FCC Response: FMT=6, result={result_code}, type=2, first_seq={first_seq}, bitrate={bitrate_kbps} Kbps, nat={need_nat_traversal}"
+                    ),
+                );
+            } else {
+                logger(
+                    LogLevel::Debug,
+                    &format!(
+                        "FCC Response: FMT=6, result={result_code}, type=2, first_seq={first_seq}, bitrate={bitrate_kbps} Kbps"
+                    ),
+                );
+            }
+
+            let mut fcc = fcc_shared.lock().unwrap();
+            fcc.unicast_start_time = get_time_ms();
+            set_state(&mut fcc, FccState::UnicastPending, "Server accepted request");
+            Ok(false)
+        }
+        3 => {
+            if buf.len() < 36 {
+                logger(
+                    LogLevel::Warn,
+                    &format!(
+                        "FCC (Huawei): response too short for redirect fields ({} bytes)",
+                        buf.len()
+                    ),
+                );
+                fallback_to_multicast(fcc_shared, signal_sock, server, "Short response").await;
+                return Err(());
+            }
+
+            let server_port = u16::from_be_bytes([buf[26], buf[27]]);
+            let server_ip = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
+
+            let redirect_ip = if server_ip != 0 {
+                Ipv4Addr::from(server_ip)
+            } else {
+                server_ip_v4(server)
+            };
+            let redirect_port = if server_port != 0 {
+                server_port
+            } else {
+                server.port()
+            };
+
+            let (same_target, overflow) = {
+                let mut fcc = fcc_shared.lock().unwrap();
+                let same = fcc.redirect_count > 0
+                    && redirect_ip == server_ip_v4(server)
+                    && redirect_port == server.port();
+                fcc.redirect_count += 1;
+                let over = fcc.redirect_count > FCC_MAX_REDIRECTS;
+                if over {
+                    logger(
+                        LogLevel::Warn,
+                        &format!(
+                            "FCC (Huawei): Too many redirects ({}), falling back to multicast",
+                            fcc.redirect_count
+                        ),
+                    );
+                } else {
+                    if server_ip != 0 {
+                        *server = SocketAddr::new(
+                            std::net::IpAddr::V4(Ipv4Addr::from(server_ip)),
+                            server.port(),
+                        );
+                        fcc.verify_server_ip = true;
+                    }
+                    if server_port != 0 {
+                        *server = SocketAddr::new(server.ip(), server_port);
+                    }
+                    set_state(&mut fcc, FccState::Init, "Server redirect");
+                }
+                (same, over)
+            };
+            if same_target {
+                return Ok(false);
+            }
+            if overflow {
+                fallback_to_multicast(fcc_shared, signal_sock, server, "Too many redirects").await;
+                return Err(());
+            }
+            Ok(true)
+        }
+        _ => {
+            logger(
+                LogLevel::Warn,
+                &format!("FCC (Huawei): Unsupported type={response_type}, falling back to multicast"),
+            );
+            fallback_to_multicast(fcc_shared, signal_sock, server, "Unsupported type").await;
+            Err(())
+        }
+    }
+}
+
+/// Send the termination packet appropriate for the session type
+/// (fcc_send_term_packet). Takes plain data so no MutexGuard is ever held
+/// across the await point.
+async fn send_term_packet(
+    fcc_type: FccType,
+    mcast_v4: Ipv4Addr,
+    signal_sock: &TokioUdpSocket,
+    server: SocketAddr,
+    seqn: u16,
+    reason: &str,
+) -> bool {
+    let (pk, name): (Vec<u8>, &'static str) = match fcc_type {
+        FccType::Huawei => (build_fcc_term_pk_huawei(mcast_v4, seqn).to_vec(), "FMT 9"),
+        FccType::Telecom => (build_fcc_term_pk_telecom(mcast_v4, seqn).to_vec(), "FMT 5"),
+    };
+    if sendto_triple(signal_sock, &pk, server).await {
+        logger(
+            LogLevel::Debug,
+            &format!("FCC: Termination packet ({name}) sent ({reason}), seqn={seqn}"),
+        );
+        true
+    } else {
+        logger(
+            LogLevel::Error,
+            &format!("FCC: Unable to send termination packet ({name}) ({reason})"),
+        );
         false
     }
 }
 
-/// FCC protocol handling for Huawei (fcc_huawei.c).
-pub mod huawei {
-    #[allow(unused_imports)]
-    use super::*;
-
-    /// Build the Huawei FCC request (binary protocol).
-    pub fn build_request(
-        mcast_group: std::net::Ipv4Addr,
-        mcast_port: u16,
-        local_ip: u32,
-        local_port: u16,
-        sequence: u32,
-    ) -> Vec<u8> {
-        // Huawei uses a compact binary protocol:
-        // magic(2)=0x0101, version(1)=1, type(1)=1(request), seq(4),
-        // group_ip(4), group_port(2), client_ip(4), client_port(2), pad(4)
-        let mut buf = Vec::with_capacity(24);
-        buf.extend_from_slice(&0x0101u16.to_be_bytes());
-        buf.push(1);
-        buf.push(1);
-        buf.extend_from_slice(&sequence.to_be_bytes());
-        buf.extend_from_slice(&u32::from(mcast_group).to_be_bytes());
-        buf.extend_from_slice(&mcast_port.to_be_bytes());
-        buf.extend_from_slice(&local_ip.to_be_bytes());
-        buf.extend_from_slice(&local_port.to_be_bytes());
-        buf.extend_from_slice(&[0u8; 4]);
-        buf
-    }
-
-    /// Parse a Huawei response: (session_id, redirect_port, ok).
-    pub fn parse_response(data: &[u8]) -> Option<(u32, u16, bool)> {
-        if data.len() < 16 {
-            return None;
-        }
-        let magic = u16::from_be_bytes([data[0], data[1]]);
-        if magic != 0x0101 {
-            return None;
-        }
-        let ok = data[3] == 0x02;
-        let session_id = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-        let port = u16::from_be_bytes([data[12], data[13]]);
-        Some((session_id, port, ok))
-    }
-
-    /// Detect the Huawei switch notification.
-    pub fn parse_switch_notify(data: &[u8]) -> bool {
-        data.len() >= 4 && data[3] == 0x03
+fn mcast_ipv4(group: Option<SocketAddr>) -> Option<Ipv4Addr> {
+    match group.and_then(|g| match g.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        _ => None,
+    }) {
+        Some(v4) => Some(v4),
+        None => None,
     }
 }
 
-/// The FCC async session task. Returns when the session ends.
-/// Behavior mirrors the C FCC state machine:
-/// 1. Send request on the signal socket
-/// 2. Receive the redirect (unicast port)
-/// 3. Receive unicast RTP on the media socket, forwarding payloads
-/// 4. On switch notification, signal the stream layer to join multicast
-/// 5. Forward multicast packets while unicast tail continues
+/// FCC Protocol Stage 3: sync notification / forced sync
+/// (fcc_handle_sync_notification). Returns true when multicast was requested.
+fn handle_sync_notification(fcc_shared: &SharedFcc, timeout_ms: i64) -> bool {
+    let mut fcc = fcc_shared.lock().unwrap();
+    if matches!(fcc.state, FccState::McastRequested | FccState::McastActive) {
+        return false;
+    }
+    if timeout_ms != 0 {
+        logger(
+            LogLevel::Debug,
+            &format!(
+                "FCC: Sync notification timeout reached ({:.1} seconds) - joining multicast",
+                timeout_ms as f64 / 1000.0
+            ),
+        );
+    } else {
+        logger(LogLevel::Debug, "FCC: Sync notification received - joining multicast");
+    }
+    set_state(&mut fcc, FccState::McastRequested, "Sync notification");
+    true
+}
+
+/// fcc_fallback_to_multicast: mark mcast active, stop the server stream and
+/// hand over to multicast.
+async fn fallback_to_multicast(
+    fcc_shared: &SharedFcc,
+    signal_sock: &TokioUdpSocket,
+    server: &mut SocketAddr,
+    reason: &str,
+) {
+    let (term_needed, server_now, fcc_type, mcast_v4) = {
+        let mut fcc = fcc_shared.lock().unwrap();
+        set_state(&mut fcc, FccState::McastActive, reason);
+        (
+            !fcc.term_sent,
+            fcc.server,
+            fcc.fcc_type,
+            mcast_ipv4(fcc.mcast_group),
+        )
+    };
+    if term_needed {
+        if let (Some(srv), Some(gv4)) = (server_now.or(Some(*server)), mcast_v4) {
+            if send_term_packet(fcc_type, gv4, signal_sock, srv, 0, reason).await {
+                let mut fcc = fcc_shared.lock().unwrap();
+                fcc.term_sent = true;
+            }
+        }
+    }
+}
+
+/// Whether the connection has been aborted (client disconnect).
+fn conn_aborted(conn_arc: &Arc<Mutex<Connection>>) -> bool {
+    match conn_arc.lock() {
+        Ok(c) => c.aborted,
+        Err(_) => true,
+    }
+}
+
+enum DispatchOutcome {
+    Redirect,
+    Sync,
+    Completed,
+    Fallback,
+    Aborted,
+}
+
+/// The FCC async session task (port of the C fcc session state machine).
+/// Returns when the session ends: 0 = multicast took over (stream continues),
+/// 1 = aborted/error.
 pub async fn fcc_session_run(
-    service: crate::service::Service,
-    fcc: &mut FccSession,
-    deliver: &mut (dyn FnMut(&[u8], crate::stream::StreamMediaOrigin) -> i64 + Send),
-    switch_notify: tokio::sync::mpsc::UnboundedSender<McastKey>,
-    status_index: i32,
-    conn_aborted: Arc<std::sync::atomic::AtomicBool>,
+    conn_arc: Arc<Mutex<Connection>>,
+    ifname: Option<String>,
+    ifname_fcc: Option<String>,
+    fcc_shared: SharedFcc,
+    mut deliver: DeliverFn,
+    switch_tx: tokio::sync::mpsc::UnboundedSender<McastKey>,
+    mut mcast_first_seq_rx: UnboundedReceiver<u16>,
+    aborted: Arc<AtomicBool>,
 ) -> i32 {
     let cfg = config::config();
-    let server = match service.fcc_addr {
-        Some(a) => a,
-        None => return -1,
-    };
-    let mcast_group = match service.addr {
-        Some(a) => a,
-        None => return -1,
-    };
-    let _ = &cfg;
 
-    fcc.initialized = true;
-    fcc.server = Some(server);
-    fcc.mcast_group = Some(mcast_group);
-    fcc.fcc_type = service.fcc_type;
-    status::status_update_client_state(status_index, ClientState::FccInit);
+    let fcc_type = {
+        let mut fcc = fcc_shared.lock().unwrap();
+        if fcc.mcast_group.is_none() || fcc.server.is_none() {
+            return 1;
+        }
+        // Signal the client status from here on.
+        status::status_update_client_state(fcc.status_index, ClientState::FccInit);
+        fcc.fcc_type
+    };
 
-    // Bind media socket (unicast RTP receiver), honoring the port range
-    let media_sock = match bind_fcc_media_socket(cfg.fcc_listen_port_min, cfg.fcc_listen_port_max).await {
-        Some(s) => s,
+    // ── Create sockets (fcc_initialize_and_request socket phase) ─────
+    let ifname_ref = crate::utils::get_upstream_interface_for_fcc(ifname.as_deref(), ifname_fcc.as_deref());
+    let huawei = fcc_type == FccType::Huawei;
+    let bound = if huawei {
+        // Huawei binds media/port and signal/port+1 as a pair.
+        bind_fcc_sockets(&cfg, ifname_ref.as_deref(), 1).await
+    } else {
+        bind_fcc_sockets(&cfg, ifname_ref.as_deref(), 0).await
+    };
+    let (media_sock, signal_sock_opt, local_media_port) = match bound {
+        Some(b) => b,
         None => {
-            logger(LogLevel::Error, "FCC: failed to bind media socket");
-            return -1;
+            logger(LogLevel::Error, "FCC: failed to bind media/signal socket(s)");
+            let mut fcc = fcc_shared.lock().unwrap();
+            set_state(&mut fcc, FccState::Error, "Bind failed");
+            return 1;
         }
     };
-    let local_port = media_sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    fcc.media_fd = -1; // tokio socket, raw fd unused
-    fcc.local_media_port = local_port;
 
-    // Local IP for FCC packets
-    let ifname = crate::utils::get_upstream_interface_for_fcc(service.ifname.as_deref(), service.ifname_fcc.as_deref());
-    let local_ip = crate::utils::get_local_ip_for_fcc(service.ifname.as_deref(), service.ifname_fcc.as_deref());
-    let _ = ifname;
-    if local_ip == 0 {
-        logger(LogLevel::Error, "FCC: could not determine local IP");
-        return -1;
+    {
+        let mut fcc = fcc_shared.lock().unwrap();
+        fcc.client_media_port = local_media_port;
     }
-
-    // Signal socket
-    let signal_sock = match TokioUdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => s,
-        Err(e) => {
-            logger(LogLevel::Error, &format!("FCC: signal socket bind failed: {e}"));
-            return -1;
-        }
-    };
-
-    fcc.sequence += 1;
-    let request = match service.fcc_type {
-        FccType::Telecom => {
-            let group = match mcast_group {
-                SocketAddr::V4(v4) => v4,
-                SocketAddr::V6(_) => return -1,
-            };
-            telecom::build_request(&group.ip().to_string(), group.port(), local_ip, local_port, fcc.sequence)
-        }
-        FccType::Huawei => {
-            let group = match mcast_group {
-                SocketAddr::V4(v4) => v4,
-                SocketAddr::V6(_) => return -1,
-            };
-            huawei::build_request(*group.ip(), group.port(), local_ip, local_port, fcc.sequence)
-        }
-    };
-
-    status::status_update_client_state(status_index, ClientState::FccRequested);
-
-    if signal_sock.send_to(&request, server).await.is_err() {
-        logger(LogLevel::Error, "FCC: request send failed");
-        return -1;
-    }
-
-    // Await the FCC server response
-    let mut resp_buf = [0u8; 2048];
-    let (session_id, unicast_port, ok) = loop {
-        tokio::select! {
-            r = signal_sock.recv_from(&mut resp_buf) => {
-                match r {
-                    Ok((n, from)) => {
-                        if from != server {
-                            continue; // source verification
-                        }
-                        let parsed = match service.fcc_type {
-                            FccType::Telecom => telecom::parse_response(&resp_buf[..n]),
-                            FccType::Huawei => huawei::parse_response(&resp_buf[..n]),
-                        };
-                        match parsed {
-                            Some((sid, port, ok)) => break (sid, port, ok),
-                            None => continue,
-                        }
-                    }
-                    Err(_) => {
-                        logger(LogLevel::Error, "FCC: response recv failed");
-                        return -1;
-                    }
-                }
+    let (signal_sock, media_sock_for_recv): (TokioUdpSocket, Option<TokioUdpSocket>) =
+        match signal_sock_opt {
+            Some(signal) => {
+                logger(
+                    LogLevel::Debug,
+                    &format!(
+                        "FCC: Bound media socket to port {local_media_port}, signal socket to port {}",
+                        local_media_port + 1
+                    ),
+                );
+                (signal, Some(media_sock))
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(FCC_CONNECT_TIMEOUT_MS as u64)) => {
-                logger(LogLevel::Error, "FCC: request timeout, falling back to multicast");
-                status::status_update_client_state(status_index, ClientState::FccMcastRequested);
-                let _ = switch_notify.send(mcast_key_from_service(&service).unwrap());
-                fcc.status = FccStatus::Fallback;
-                fcc.state = FccState::McastActive;
+            None => (media_sock, None),
+        };
+
+    // ── Request/redirect loop with the full receive state machine ────
+    let mut server = fcc_shared.lock().unwrap().server.unwrap();
+    for _ in 0..=FCC_MAX_REDIRECTS {
+        if send_request(&fcc_shared, &signal_sock, server).await.is_err() {
+            fallback_to_multicast(&fcc_shared, &signal_sock, &mut server, "Request failed").await;
+            notify_switch(&fcc_shared, &switch_tx);
+            return 0;
+        }
+
+        let outcome = recv_loop(
+            fcc_shared.clone(),
+            &signal_sock,
+            media_sock_for_recv.as_ref(),
+            &mut server,
+            &mut deliver,
+            &conn_arc,
+            &aborted,
+            &mut mcast_first_seq_rx,
+        )
+        .await;
+
+        match outcome {
+            DispatchOutcome::Redirect => continue, // repeat the request
+            DispatchOutcome::Sync | DispatchOutcome::Fallback => {
+                notify_switch(&fcc_shared, &switch_tx);
                 return 0;
             }
-            _ = async { while !conn_aborted.load(std::sync::atomic::Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(100)).await; } } => {
+            DispatchOutcome::Completed => return 0,
+            DispatchOutcome::Aborted => {
+                let (term_needed, srv, fcc_type, mcast_v4) = {
+                    let mut fcc = fcc_shared.lock().unwrap();
+                    let needed = !fcc.term_sent;
+                    fcc.state = FccState::McastActive;
+                    (
+                        needed,
+                        fcc.server,
+                        fcc.fcc_type,
+                        mcast_ipv4(fcc.mcast_group),
+                    )
+                };
+                if term_needed {
+                    if let (Some(srv), Some(gv4)) = (srv, mcast_v4) {
+                        let _ =
+                            send_term_packet(fcc_type, gv4, &signal_sock, srv, 0, "client disconnect").await;
+                    }
+                }
                 return 1;
             }
         }
-    };
-
-    if !ok {
-        logger(LogLevel::Warn, "FCC: server refused, falling back to multicast");
-        status::status_update_client_state(status_index, ClientState::FccMcastRequested);
-        let _ = switch_notify.send(mcast_key_from_service(&service).unwrap());
-        fcc.status = FccStatus::Fallback;
-        fcc.state = FccState::McastActive;
-        return 0;
     }
-
-    fcc.session_id = session_id;
-    status::status_update_client_state(status_index, ClientState::FccUnicastPending);
-
-    // Unicast phase: receive RTP on media_sock until the switch notification
-    let unicast_target = if unicast_port > 0 {
-        SocketAddr::new(server.ip(), unicast_port)
-    } else {
-        server
-    };
-
-    fcc.state = FccState::UnicastPending;
-    fcc.status = FccStatus::Active;
-    let mcast_key = mcast_key_from_service(&service);
-    let mut switched = false;
-    let last_packet = get_time_ms();
-    let mut last_packet = last_packet;
-
-    loop {
-        let mut pkt = vec![0u8; 2048];
-        tokio::select! {
-            r = media_sock.recv_from(&mut pkt) => {
-                match r {
-                    Ok((n, from)) => {
-                        // Unicast RTP arrives from the FCC server's media port
-                        let _ = from;
-                        last_packet = get_time_ms();
-                        if fcc.state == FccState::UnicastPending {
-                            fcc.state = FccState::UnicastActive;
-                            status::status_update_client_state(status_index, ClientState::FccUnicastActive);
-                        }
-                        let (kind, pr) = match rtp_get_payload(&pkt[..n]) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        if kind == RTP_RET_FEC {
-                            continue;
-                        }
-                        let payload = &pkt[pr.start..pr.end];
-                        let _ = deliver(payload, crate::stream::StreamMediaOrigin::FccUnicast);
-                    }
-                    Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                }
-            }
-            r = signal_sock.recv_from(&mut resp_buf) => {
-                if let Ok((n, _)) = r {
-                    let switched_now = match service.fcc_type {
-                        FccType::Telecom => telecom::parse_switch_notify(&resp_buf[..n]),
-                        FccType::Huawei => huawei::parse_switch_notify(&resp_buf[..n]),
-                    };
-                    if switched_now && !switched {
-                        switched = true;
-                        fcc.state = FccState::McastRequested;
-                        status::status_update_client_state(status_index, ClientState::FccMcastRequested);
-                        if let Some(key) = &mcast_key {
-                            let _ = switch_notify.send(key.clone());
-                        }
-                        fcc.state = FccState::McastActive;
-                        status::status_update_client_state(status_index, ClientState::FccMcastActive);
-                    }
-                }
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                if get_time_ms() - last_packet > FCC_UNICAST_TIMEOUT_MS && !switched {
-                    // Unicast stopped without a switch: fall back to multicast
-                    logger(LogLevel::Debug, "FCC: unicast idle, requesting multicast");
-                    switched = true;
-                    status::status_update_client_state(status_index, ClientState::FccMcastRequested);
-                    if let Some(key) = &mcast_key {
-                        let _ = switch_notify.send(key.clone());
-                    }
-                    fcc.state = FccState::McastActive;
-                    status::status_update_client_state(status_index, ClientState::FccMcastActive);
-                }
-                if get_time_ms() - last_packet > FCC_MCAST_WAIT_TIMEOUT_MS && switched {
-                    // Multicast has taken over; end the FCC session
-                    break;
-                }
-                if conn_aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                    return 1;
-                }
-            }
-        }
-    }
-
-    fcc.status = FccStatus::Fallback;
+    logger(
+        LogLevel::Warn,
+        "FCC: too many redirects, falling back to multicast",
+    );
+    fallback_to_multicast(&fcc_shared, &signal_sock, &mut server, "Redirect loop").await;
+    notify_switch(&fcc_shared, &switch_tx);
     0
 }
 
-/// Bind the FCC media socket within the configured port range.
-async fn bind_fcc_media_socket(port_min: i32, port_max: i32) -> Option<TokioUdpSocket> {
-    if port_min <= 0 || port_max < port_min {
-        // Any port
-        return TokioUdpSocket::bind("0.0.0.0:0").await.ok();
+fn notify_switch(fcc_shared: &SharedFcc, switch_tx: &tokio::sync::mpsc::UnboundedSender<McastKey>) {
+    let key = {
+        let fcc = fcc_shared.lock().unwrap();
+        fcc.mcast_group.map(|g| McastKey {
+            group: g,
+            source: None,
+            fec_port: 0,
+            ifname: None,
+        })
+    };
+    if let Some(key) = key {
+        let _ = switch_tx.send(key);
     }
-    for port in port_min..=port_max {
-        if let Ok(s) = TokioUdpSocket::bind(("0.0.0.0", port as u16)).await {
-            return Some(s);
+}
+
+async fn send_request(
+    fcc_shared: &SharedFcc,
+    signal_sock: &TokioUdpSocket,
+    server: SocketAddr,
+) -> Result<(), ()> {
+    let (fcc_type, mcast_group, mcast_port, client_port) = {
+        let mut fcc = fcc_shared.lock().unwrap();
+        let group = match fcc.mcast_group {
+            Some(SocketAddr::V4(v4)) => *v4.ip(),
+            _ => return Err(()),
+        };
+        fcc.state = FccState::Requested;
+        (
+            fcc.fcc_type,
+            group,
+            fcc.mcast_group.unwrap().port(),
+            fcc.client_media_port,
+        )
+    };
+    let local_ip = crate::utils::get_local_ip_for_fcc(None, None);
+    let (pk, name): (Vec<u8>, &'static str) = match fcc_type {
+        FccType::Huawei => {
+            if local_ip == 0 {
+                logger(LogLevel::Error, "FCC (Huawei): Cannot determine local IP for request");
+                return Err(());
+            }
+            (
+                build_fcc_request_pk_huawei(mcast_group, local_ip, client_port).to_vec(),
+                "FMT 5",
+            )
+        }
+        FccType::Telecom => (
+            build_fcc_request_pk_telecom(mcast_group, mcast_port, client_port).to_vec(),
+            "FMT 2",
+        ),
+    };
+    if sendto_triple(signal_sock, &pk, server).await {
+        logger(
+            LogLevel::Debug,
+            &format!("FCC: Request ({name}) sent to server {server}"),
+        );
+        let mut fcc = fcc_shared.lock().unwrap();
+        fcc.last_data_time = get_time_ms();
+        set_state(&mut fcc, FccState::Requested, "Request sent");
+        Ok(())
+    } else {
+        logger(LogLevel::Error, &format!("FCC: Unable to send request message ({name})"));
+        Err(())
+    }
+}
+
+/// The receive + tick state machine until sync/fallback/complete
+/// (fcc_handle_socket_event + fcc_session_tick).
+async fn recv_loop(
+    fcc_shared: SharedFcc,
+    signal_sock: &TokioUdpSocket,
+    media_sock: Option<&TokioUdpSocket>,
+    server: &mut SocketAddr,
+    deliver: &mut DeliverFn,
+    conn_arc: &Arc<Mutex<Connection>>,
+    aborted: &Arc<AtomicBool>,
+    mcast_first_seq_rx: &mut UnboundedReceiver<u16>,
+) -> DispatchOutcome {
+    let mut rbuf_signal = vec![0u8; 2048];
+    let mut rbuf_media = vec![0u8; 2048];
+    loop {
+        if aborted.load(Ordering::SeqCst) || conn_aborted(conn_arc) {
+            return DispatchOutcome::Aborted;
+        }
+        let now = get_time_ms();
+
+        // ── Session tick (fcc_session_tick) ─────────────────────────
+        {
+            let mut fcc = fcc_shared.lock().unwrap();
+            let elapsed = now - fcc.last_data_time;
+            match fcc.state {
+                FccState::McastActive => {
+                    // Multicast took over; the transition buffer flushes on the
+                    // delivery side. This task can stop.
+                    return DispatchOutcome::Completed;
+                }
+                FccState::Requested | FccState::UnicastPending => {
+                    if elapsed >= FCC_TIMEOUT_SIGNALING_MS {
+                        if fcc.state == FccState::Requested {
+                            logger(
+                                LogLevel::Warn,
+                                &format!(
+                                    "FCC: Server response timeout ({FCC_TIMEOUT_SIGNALING_MS} ms) from {server}, falling back to multicast"
+                                ),
+                            );
+                        } else {
+                            logger(
+                                LogLevel::Warn,
+                                &format!(
+                                    "FCC: Server accepted but no unicast arrived within {FCC_TIMEOUT_SIGNALING_MS} ms, falling back to multicast"
+                                ),
+                            );
+                        }
+                        return DispatchOutcome::Fallback;
+                    }
+                }
+                FccState::UnicastActive | FccState::McastRequested => {
+                    if fcc.state == FccState::McastRequested && fcc.term_sent {
+                        let idle_since = fcc.last_unicast_time.max(fcc.term_sent_time);
+                        if now - idle_since >= FCC_TIMEOUT_UNICAST_TAIL_MS {
+                            logger(
+                                LogLevel::Info,
+                                "FCC: Switching to multicast stream (Unicast tail timeout)",
+                            );
+                            set_state(&mut fcc, FccState::McastActive, "Unicast tail timeout");
+                            return DispatchOutcome::Completed;
+                        }
+                    }
+                    if fcc.state == FccState::UnicastActive && elapsed >= FCC_TIMEOUT_UNICAST_MS {
+                        logger(
+                            LogLevel::Warn,
+                            &format!(
+                                "FCC: Unicast stream interrupted ({:.1} seconds), falling back to multicast",
+                                FCC_TIMEOUT_UNICAST_MS as f64 / 1000.0
+                            ),
+                        );
+                        return DispatchOutcome::Fallback;
+                    }
+                    if fcc.state == FccState::UnicastActive && fcc.unicast_start_time > 0 {
+                        if now - fcc.unicast_start_time >= FCC_TIMEOUT_SYNC_WAIT_MS {
+                            if handle_sync_notification(&fcc_shared, FCC_TIMEOUT_SYNC_WAIT_MS) {
+                                return DispatchOutcome::Sync;
+                            }
+                        }
+                    }
+                }
+                FccState::Init | FccState::Error => {}
+            }
+        }
+
+        // ── Termination message trigger from the multicast path ──────
+        while let Ok(seqn) = mcast_first_seq_rx.try_recv() {
+            let pending_send = {
+                let mut fcc = fcc_shared.lock().unwrap();
+                if fcc.term_sent {
+                    None
+                } else {
+                    fcc.term_seqn = seqn;
+                    let gv4 = match mcast_ipv4(fcc.mcast_group) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let pk = match fcc.fcc_type {
+                        FccType::Huawei => build_fcc_term_pk_huawei(gv4, fcc.term_seqn.wrapping_add(2)),
+                        FccType::Telecom => {
+                            build_fcc_term_pk_telecom(gv4, fcc.term_seqn.wrapping_add(2))
+                        }
+                    };
+                    let target = fcc.server.unwrap_or(*server);
+                    Some((pk, target))
+                }
+            };
+            if let Some((pk, target)) = pending_send {
+                let _ = sendto_triple(signal_sock, &pk, target).await;
+                let mut fcc = fcc_shared.lock().unwrap();
+                fcc.term_sent = true;
+                fcc.term_sent_time = get_time_ms();
+                logger(
+                    LogLevel::Debug,
+                    &format!("FCC: Normal termination message sent, term_seqn={} (+2)", fcc.term_seqn),
+                );
+                break;
+            }
+        }
+
+        // ── Receive from either socket ───────────────────────────────
+        tokio::select! {
+            r = signal_sock.recv_from(&mut rbuf_signal) => {
+                let (n, peer) = match r {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Err(outcome) = process_datagram(
+                    fcc_shared.clone(), signal_sock, media_sock, server,
+                    deliver, &rbuf_signal[..n], peer,
+                ).await {
+                    return outcome;
+                }
+            }
+            r = async {
+                match media_sock {
+                    Some(s) => s.recv_from(&mut rbuf_media).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (n, peer) = match r {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Err(outcome) = process_datagram(
+                    fcc_shared.clone(), signal_sock, media_sock, server,
+                    deliver, &rbuf_media[..n], peer,
+                ).await {
+                    return outcome;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                // Loop back for the tick / termination triggers
+            }
         }
     }
-    None
+}
+
+/// Handle one received datagram (fcc_handle_socket_event body).
+/// Returns Err(DispatchOutcome) when the outer loop must exit.
+async fn process_datagram(
+    fcc_shared: SharedFcc,
+    _signal_sock: &TokioUdpSocket,
+    _media_sock: Option<&TokioUdpSocket>,
+    _server: &mut SocketAddr,
+    deliver: &mut DeliverFn,
+    data: &[u8],
+    peer: SocketAddr,
+) -> Result<(), DispatchOutcome> {
+    {
+        let mut fcc = fcc_shared.lock().unwrap();
+        fcc.last_data_time = get_time_ms();
+        // Verify the packet comes from the expected FCC server
+        if fcc.verify_server_ip && peer.ip() != fcc.server.map(|s| s.ip()).unwrap_or(peer.ip()) {
+            return Ok(());
+        }
+    }
+
+    if is_rtcp_packet(data) {
+        // RTCP control message from the FCC server
+        let is_huawei = {
+            let fcc = fcc_shared.lock().unwrap();
+            fcc.fcc_type == FccType::Huawei
+        };
+        let mut server_copy = fcc_shared.lock().unwrap().server.unwrap_or(peer);
+        let result = if is_huawei {
+            huawei_handle_response(&fcc_shared, _signal_sock, _media_sock, &mut server_copy, data).await
+        } else {
+            telecom_handle_response(&fcc_shared, _signal_sock, &mut server_copy, data).await
+        };
+        // Keep any server redirect applied by the handler
+        fcc_shared.lock().unwrap().server = Some(server_copy);
+        match result {
+            Ok(true) => return Err(DispatchOutcome::Redirect),
+            Ok(false) => {}
+            Err(()) => return Err(DispatchOutcome::Fallback),
+        }
+    } else {
+        // RTP media packet from the FCC unicast stream (fcc_handle_unicast_media)
+        let (payload, seqn, is_fec) = {
+            match crate::rtp_payload::rtp_get_seqn(data) {
+                Some(seqn) => match crate::rtp_payload::rtp_get_payload(data) {
+                    Ok((kind, pr)) => (
+                        data[pr.start..pr.end].to_vec(),
+                        Some(seqn),
+                        kind == crate::rtp_payload::RTP_RET_FEC,
+                    ),
+                    Err(_) => return Ok(()),
+                },
+                None => (data.to_vec(), None, false),
+            }
+        };
+
+        {
+            let mut fcc = fcc_shared.lock().unwrap();
+            if matches!(fcc.state, FccState::McastActive | FccState::Error) {
+                return Ok(());
+            }
+            if fcc.state == FccState::UnicastPending {
+                set_state(&mut fcc, FccState::UnicastActive, "First unicast packet received");
+                logger(LogLevel::Info, "FCC: Unicast stream started successfully");
+            }
+            // Track the highest received media sequence (FEC packets are
+            // numbered separately from the media).
+            if let Some(seqn) = seqn {
+                if !is_fec
+                    && (!fcc.unicast_max_seq_valid
+                        || (seqn.wrapping_sub(fcc.unicast_max_seq) as i16) > 0)
+                {
+                    fcc.unicast_max_seq = seqn;
+                    fcc.unicast_max_seq_valid = true;
+                }
+            }
+            fcc.last_unicast_time = get_time_ms();
+        }
+
+        deliver(&payload, StreamMediaOrigin::FccUnicast);
+
+        let done = {
+            let fcc = fcc_shared.lock().unwrap();
+            fcc.unicast_reached_term()
+        };
+        if done {
+            let mut fcc = fcc_shared.lock().unwrap();
+            logger(
+                LogLevel::Info,
+                "FCC: Switching to multicast stream (Reached termination sequence)",
+            );
+            set_state(&mut fcc, FccState::McastActive, "Reached termination sequence");
+            return Err(DispatchOutcome::Completed);
+        }
+    }
+    Ok(())
 }

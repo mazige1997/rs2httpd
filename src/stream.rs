@@ -4,7 +4,7 @@
 
 use crate::buffer_pool::BufferRef;
 use crate::connection::{Connection, WriteStatus};
-use crate::fcc::{FccSession, FccStatus, FccType};
+use crate::fcc::{FccStatus, FccType, SharedFcc};
 use crate::rtsp::RtspSession;
 use crate::service::Service;
 use std::sync::{Arc, Mutex};
@@ -99,7 +99,7 @@ pub struct StreamContext {
 
     pub metadata: StreamMetadata,
 
-    pub fcc: FccSession,
+    pub fcc: Option<SharedFcc>,
     pub rtsp: Option<Arc<Mutex<RtspSession>>>,
     pub http_proxy_paused: bool,
     pub has_http_proxy: bool,
@@ -137,7 +137,7 @@ impl StreamContext {
             start_time: 0,
             last_startup_flush: 0,
             metadata: StreamMetadata::default(),
-            fcc: FccSession::default(),
+            fcc: None,
             rtsp: None,
             http_proxy_paused: false,
             has_http_proxy: false,

@@ -202,6 +202,57 @@ impl<'a> DeliverSink for BatchSink<'a> {
                 if !c.headers_sent {
                     crate::stream::stream_send_http_headers(&mut c, "video/mp2t", None);
                 }
+                // FCC transition (fcc_handle_mcast_transition /
+                // fcc_handle_mcast_active): while the unicast stream is being
+                // drained, buffer multicast packets; once the FCC session is
+                // complete, flush the pending chain first and then deliver.
+                let mut skip_delivery = false;
+                if let Some(fcc_shared) = c.stream.fcc.clone() {
+                    let flush: Option<Vec<Vec<u8>>> = {
+                        let mut fcc = fcc_shared.lock().unwrap();
+                        if !fcc.initialized {
+                            None
+                        } else {
+                            let seqn = rtp_get_seqn(buf.full_datagram());
+                            if fcc.state == crate::fcc::FccState::McastRequested {
+                                // The termination message must name the first
+                                // multicast media sequence.
+                                if !fcc.term_sent {
+                                    if let (Some(tx), Some(seq)) = (&fcc.mcast_first_seq_tx, seqn) {
+                                        let _ = tx.send(seq);
+                                    }
+                                }
+                                fcc.pending.push(payload.to_vec());
+                                // Unicast may already have caught up.
+                                if fcc.unicast_reached_term() {
+                                    fcc.state = crate::fcc::FccState::McastActive;
+                                }
+                            }
+                            if fcc.state == crate::fcc::FccState::McastActive && !fcc.pending.is_empty() {
+                                Some(std::mem::take(&mut fcc.pending))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(pending) = flush {
+                        drop(c);
+                        for p in &pending {
+                            let mut c2 = conn.lock().unwrap();
+                            if c2.queue_output(Some(p)) {
+                                crate::worker::notify_write_by_conn(conn);
+                            }
+                        }
+                        c = conn.lock().unwrap();
+                    }
+                    skip_delivery = {
+                        let fcc = fcc_shared.lock().unwrap();
+                        fcc.initialized && fcc.state == crate::fcc::FccState::McastRequested
+                    };
+                }
+                if skip_delivery {
+                    continue;
+                }
                 if c.queue_output(Some(payload)) {
                     crate::worker::notify_write_by_conn(conn);
                 }

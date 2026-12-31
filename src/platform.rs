@@ -349,13 +349,13 @@ pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option
                         let sin6 = make_sockaddr_in6(g6.ip(), g6.port(), g6.flowinfo(), g6.scope_id());
                         std::ptr::copy_nonoverlapping(
                             &sin6 as *const libc::sockaddr_in6 as *const u8,
-                            &mut gsr.gsr_group as *mut libc::sockaddr_storage as *mut u8,
+                            std::ptr::addr_of_mut!(gsr.gsr_group) as *mut libc::sockaddr_storage as *mut u8,
                             std::mem::size_of::<libc::sockaddr_in6>(),
                         );
                         let ssin6 = make_sockaddr_in6(s6, 0, 0, 0);
                         std::ptr::copy_nonoverlapping(
                             &ssin6 as *const libc::sockaddr_in6 as *const u8,
-                            &mut gsr.gsr_source as *mut libc::sockaddr_storage as *mut u8,
+                            std::ptr::addr_of_mut!(gsr.gsr_source) as *mut libc::sockaddr_storage as *mut u8,
                             std::mem::size_of::<libc::sockaddr_in6>(),
                         );
                         return libc::setsockopt(
