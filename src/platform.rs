@@ -210,13 +210,14 @@ pub fn platform_set_parent_death_signal(sig: i32) {
 
 /// SOL_IPV6 is not exported by the apple libc crate; IPPROTO_IPV6 is the
 /// same socket-option level (41) on every platform.
-#[cfg(target_vendor = "apple")]
+#[cfg(all(unix, target_vendor = "apple"))]
 const SOL_IPV6: libc::c_int = libc::IPPROTO_IPV6;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 const SOL_IPV6: libc::c_int = libc::SOL_IPV6;
 
 /// Build a sockaddr_in6, filling sin6_len on BSD-family platforms where the
 /// field exists in the libc struct (Linux has no such field).
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_vendor = "apple"))]
 fn make_sockaddr_in6(
     ip: &std::net::Ipv6Addr,
     port: u16,
@@ -359,7 +360,7 @@ pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option
                         );
                         return libc::setsockopt(
                             fd,
-                            libc::SOL_IPV6,
+                            SOL_IPV6,
                             libc::MCAST_JOIN_SOURCE_GROUP,
                             &gsr as *const _ as *const libc::c_void,
                             std::mem::size_of::<libc::group_source_req>() as libc::socklen_t,
@@ -376,7 +377,7 @@ pub fn platform_mcast_join(fd: i32, group: &std::net::SocketAddr, source: Option
                 };
                 libc::setsockopt(
                     fd,
-                    libc::SOL_IPV6,
+                    SOL_IPV6,
                     IPV6_JOIN_GROUP,
                     &mreq as *const _ as *const libc::c_void,
                     std::mem::size_of::<libc::ipv6_mreq>() as libc::socklen_t,
